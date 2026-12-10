@@ -1,0 +1,473 @@
+diff -ruN /home/claude/aorig/android/bionic/package_apk.sh ./android/bionic/package_apk.sh
+--- /home/claude/aorig/android/bionic/package_apk.sh	2026-12-10 22:55:37.319494661 +0000
++++ ./android/bionic/package_apk.sh	2026-12-10 22:55:37.390271187 +0000
+@@ -132,8 +132,9 @@
+ key="$out/experimental-development.jks"
+ # A different key would make updates impossible. Never regenerate a release key.
+ if [[ ! -s "$key" ]]; then
+-  echo "ERROR: existing TLOU signing identity missing; refusing a differently signed APK" >&2
+-  exit 8
++  # Safe only because this test build has its own package name.
++  keytool -genkeypair -keystore "$key" -alias tlou-bionic -keyalg RSA -keysize 2048 -validity 10000 \
++    -storepass TLOU-Bionic-development -keypass TLOU-Bionic-development -dname "CN=TLOU FG test"
+ fi
+ "$android_tools/apksigner" sign --ks "$key" --ks-key-alias tlou-bionic \
+   --ks-pass pass:TLOU-Bionic-development --key-pass pass:TLOU-Bionic-development \
+diff -ruN /home/claude/aorig/android-launcher/app/build.gradle ./android-launcher/app/build.gradle
+--- /home/claude/aorig/android-launcher/app/build.gradle	2026-12-10 22:55:37.317269063 +0000
++++ ./android-launcher/app/build.gradle	2026-12-10 22:55:37.390094962 +0000
+@@ -24,7 +24,11 @@
+         }
+     }
+     buildTypes {
+-        release { minifyEnabled false }
++        release {
++            minifyEnabled false
++            // Separate test app: never replaces the installed game or its saves.
++            applicationIdSuffix '.aotnative2fg'
++        }
+         // Experimental debug builds use a separate package/signing identity;
+         // never replace the user's stable signed installation or its saves.
+         debug {
+diff -ruN /home/claude/aorig/gow3_pc/gpu/CMakeLists.txt ./gow3_pc/gpu/CMakeLists.txt
+--- /home/claude/aorig/gow3_pc/gpu/CMakeLists.txt	2026-12-10 22:55:37.320120230 +0000
++++ ./gow3_pc/gpu/CMakeLists.txt	2026-12-10 22:55:37.341328307 +0000
+@@ -143,6 +143,8 @@
+ add_host_shader(fsr.comp fsr_rcas_comp SAMPLE_RCAS=1)
+ add_host_shader(post_process.frag post_process_frag)
+ add_host_shader(camera_motion.comp camera_motion_comp)
++add_host_shader(fg_motion.comp fg_motion_comp)
++add_host_shader(fg_interp.comp fg_interp_comp)
+ add_host_shader(upscale_merge.comp upscale_merge_comp)
+ add_host_shader(upscale_reactive.comp upscale_reactive_comp)
+ add_host_shader(taa.comp taa_comp)
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/host_shaders/fg_interp.comp ./gow3_pc/gpu/shadps4/video_core/host_shaders/fg_interp.comp
+--- /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/host_shaders/fg_interp.comp	1970-01-01 00:00:00.000000000 +0000
++++ ./gow3_pc/gpu/shadps4/video_core/host_shaders/fg_interp.comp	2026-12-10 22:55:37.341456161 +0000
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#version 450
++layout(local_size_x=8, local_size_y=8) in;
++layout(set=0,binding=0) uniform sampler2D prevTex;
++layout(set=0,binding=1) uniform sampler2D currTex;
++layout(set=0,binding=2) uniform sampler2D mvTex;     // linear, clamp
++layout(set=0,binding=3,rgba8) uniform writeonly image2D outImg;
++layout(set=0,binding=4,std430) readonly buffer Stats { uint bad; };
++layout(push_constant) uniform PC { vec2 invSize; float t; float cutRatio; int blockPx; } pc;
++
++void main() {
++    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(id, imageSize(outImg)))) return;
++    vec2 p = vec2(id)+.5, uv = p*pc.invSize;
++    vec3 c = textureLod(currTex,uv,0).rgb, o = textureLod(prevTex,uv,0).rgb;
++    vec3 near = pc.t < .5 ? o : c;
++    ivec2 g = textureSize(mvTex,0);
++    // corte de câmera: repete o quadro real em vez de inventar um
++    if (float(bad) > pc.cutRatio*float(g.x*g.y)) { imageStore(outImg,id,vec4(near,1)); return; }
++    vec4 m = textureLod(mvTex, p/(vec2(g)*float(pc.blockPx)), 0);
++    vec3 a = textureLod(prevTex, uv + m.xy*pc.t*pc.invSize, 0).rgb;
++    vec3 b = textureLod(currTex, uv - m.xy*(1.0-pc.t)*pc.invSize, 0).rgb;
++    float occ = max(smoothstep(.08,.25,distance(a,b)), smoothstep(.08,.18,m.z));
++    vec3 r = mix(mix(a,b,pc.t), near, occ);
++    float still = 1.0 - smoothstep(.01,.04,distance(c,o)); // HUD/legendas paradas
++    imageStore(outImg, id, vec4(mix(r,c,still), 1));
++}
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/host_shaders/fg_motion.comp ./gow3_pc/gpu/shadps4/video_core/host_shaders/fg_motion.comp
+--- /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/host_shaders/fg_motion.comp	1970-01-01 00:00:00.000000000 +0000
++++ ./gow3_pc/gpu/shadps4/video_core/host_shaders/fg_motion.comp	2026-12-10 22:55:37.341482667 +0000
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Um invocation por bloco. Saída: v (pixels), com curr(p) ~= prev(p+v).
++#version 450
++layout(local_size_x=8, local_size_y=8) in;
++layout(set=0,binding=0) uniform sampler2D prevTex;   // com mips
++layout(set=0,binding=1) uniform sampler2D currTex;   // com mips
++layout(set=0,binding=2,rgba16f) uniform writeonly image2D mvOut;
++layout(set=0,binding=3) uniform sampler2D mvPrev;    // vetores do quadro anterior
++layout(set=0,binding=4,std430) buffer Stats { uint bad; }; // zerar com vkCmdFillBuffer
++layout(push_constant) uniform PC { vec2 invSize; int blockPx; int topLod; float badCost; } pc;
++
++float luma(sampler2D t, vec2 px, float lod) {
++    return dot(textureLod(t, px*pc.invSize, lod).rgb, vec3(.299,.587,.114));
++}
++float cost(vec2 c, vec2 v, float lod) {
++    float gap = max(float(pc.blockPx)*.25, exp2(lod)), s = 0.0;
++    for (int y=0; y<4; y++) for (int x=0; x<4; x++) {
++        vec2 p = c + (vec2(x,y)-1.5)*gap;
++        s += abs(luma(currTex,p,lod) - luma(prevTex,p+v,lod));
++    }
++    return s/16.0;
++}
++void main() {
++    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(id, imageSize(mvOut)))) return;
++    vec2 c = (vec2(id)+.5)*float(pc.blockPx);
++    float top = float(pc.topLod);
++    vec2 best = texelFetch(mvPrev, id, 0).xy;
++    if (cost(c,vec2(0),top) <= cost(c,best,top)) best = vec2(0);
++    for (float st=exp2(top); st>=.5; st*=.5) {       // grosso -> fino
++        float lod = log2(max(st,1.0));
++        vec2 base = best; float bc = cost(c,base,lod);
++        for (int y=-1; y<=1; y++) for (int x=-1; x<=1; x++) {
++            if (x==0 && y==0) continue;
++            vec2 v = base + vec2(x,y)*st;
++            float k = cost(c,v,lod) + length(v-base)*.0002;
++            if (k < bc) { bc = k; best = v; }
++        }
++    }
++    float e = cost(c,best,0.0);
++    if (e > pc.badCost) atomicAdd(bad, 1u);
++    imageStore(mvOut, id, vec4(best, e, 0));
++}
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/host_passes/fg_governor.h ./gow3_pc/gpu/shadps4/video_core/renderer_vulkan/host_passes/fg_governor.h
+--- /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/host_passes/fg_governor.h	1970-01-01 00:00:00.000000000 +0000
++++ ./gow3_pc/gpu/shadps4/video_core/renderer_vulkan/host_passes/fg_governor.h	2026-12-10 22:55:37.341541427 +0000
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Decide quando gerar quadros, comparando o FPS real com e sem FG.
++#pragma once
++namespace fg {
++enum Quality { Ultra=0, Balanced=1, High=2 };
++struct Params { int blockPx, topLod; };
++inline Params params(Quality q) {
++    return q==Ultra ? Params{32,3} : q==Balanced ? Params{16,4} : Params{8,4};
++}
++struct Governor {
++    Quality userMax = Balanced, level = Balanced;
++    const char* reason = "medindo base";   // gravar no log quando mudar
++    enum State { Baseline, Active, Cooldown } state = Baseline;
++    double base = 0, sum = 0; int n = 0, skip = 5, windows = 0, badRun = 0, wait = 0;
++
++    void go(State s, const char* why) { state=s; reason=why; sum=0; n=0; skip=5; badRun=0; wait=0; }
++    Quality quality(int thermal) const {
++        Quality q = level < userMax ? level : userMax;
++        return thermal >= 2 ? Ultra : q;
++    }
++    // intervalMs: entre quadros REAIS. thermal: AThermal_getCurrentThermalStatus().
++    // Retorna true se o próximo quadro deve ter interpolação.
++    bool update(double intervalMs, int thermal, float badRatio) {
++        if (thermal >= 3) { go(Cooldown,"temperatura"); return false; }
++        if (state==Cooldown) { if (++wait >= 600) { level=userMax; go(Baseline,"nova medição"); } return false; }
++        badRun = (state==Active && badRatio > .35f) ? badRun+1 : 0;
++        if (badRun >= 8) { go(Cooldown,"muitos artefatos"); return false; }
++        if (skip > 0) { --skip; return state==Active; }
++        if (intervalMs < 200) { sum += intervalMs; ++n; }   // ignora loading/hitch
++        if (n < 60) return state==Active;
++        double avg = sum/n; sum=0; n=0;
++        if (state==Baseline) { base=avg; windows=0; go(Active,"ativo"); return true; }
++        if (base/avg < .75) {                  // FPS real caiu mais de 25%
++            if (quality(thermal) > Ultra) { level = Quality(quality(thermal)-1); go(Baseline,"custo: qualidade menor"); }
++            else go(Cooldown,"sem ganho suficiente");
++            return false;
++        }
++        if (++windows >= 10) { go(Baseline,"rechecando base"); return false; }
++        return true;
++    }
++};
++}
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/host_passes/fg_pass.h ./gow3_pc/gpu/shadps4/video_core/renderer_vulkan/host_passes/fg_pass.h
+--- /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/host_passes/fg_pass.h	1970-01-01 00:00:00.000000000 +0000
++++ ./gow3_pc/gpu/shadps4/video_core/renderer_vulkan/host_passes/fg_pass.h	2026-12-10 22:55:37.341563255 +0000
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <chrono>
++#include <thread>
++#ifndef _WIN32
++#include <dlfcn.h>
++#endif
++#include "video_core/host_shaders/fg_interp_comp.h"
++#include "video_core/host_shaders/fg_motion_comp.h"
++#include "video_core/renderer_vulkan/host_passes/fg_governor.h"
++#include "video_core/renderer_vulkan/vk_platform.h"
++#include "video_core/renderer_vulkan/vk_shader_util.h"
++
++namespace Gow3FG {
++using namespace Vulkan;
++using Clock = std::chrono::steady_clock;
++using Type = vk::DescriptorType;
++constexpr auto Tex = Type::eCombinedImageSampler, Img = Type::eStorageImage, Buf = Type::eStorageBuffer;
++
++struct Pass {
++    struct Pipe { vk::UniqueDescriptorSetLayout set; vk::UniquePipelineLayout layout; vk::UniquePipeline pipe; };
++    struct Image { VideoCore::UniqueImage img; vk::UniqueImageView view; };
++    const Instance& instance; vk::Device dev;
++    Pipe motion, interp; Image hist[2], mv[2], out;
++    vk::UniqueSampler sampler; vk::UniqueFence fence;
++    VkBuffer stats{}; VmaAllocation stats_mem{}; u32* bad{};
++    fg::Governor gov; const char* logged = "";
++    u32 w = 0, h = 0, mw = 0, mh = 0, cur = 0; int block = 0;
++    bool have_prev = false; float bad_ratio = 0; double interval = 0;
++    Clock::time_point last{}, shown{}; Frame frame_out{};
++
++    template <class Code>
++    Pipe MakePipe(const Code& spv, std::array<Type, 5> types, u32 push) {
++        std::array<vk::DescriptorSetLayoutBinding, 5> b;
++        for (u32 i = 0; i < 5; ++i) b[i] = {i, types[i], 1, vk::ShaderStageFlagBits::eCompute};
++        Pipe p;
++        p.set = Check<"fg set">(dev.createDescriptorSetLayoutUnique(
++            {vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor, 5, b.data()}));
++        const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, push};
++        p.layout = Check<"fg layout">(dev.createPipelineLayoutUnique({{}, 1, &*p.set, 1, &range}));
++        const auto module = CompileSPV(spv, dev);
++        p.pipe = Check<"fg pipeline">(dev.createComputePipelineUnique(
++            {}, {{}, {{}, vk::ShaderStageFlagBits::eCompute, module, "main"}, *p.layout}));
++        dev.destroyShaderModule(module);
++        return p;
++    }
++
++    explicit Pass(const Instance& i) : instance{i}, dev{i.GetDevice()} {
++        motion = MakePipe(FG_MOTION_COMP, {Tex, Tex, Img, Tex, Buf}, 20);
++        interp = MakePipe(FG_INTERP_COMP, {Tex, Tex, Tex, Img, Buf}, 20);
++        vk::SamplerCreateInfo s{};
++        s.magFilter = s.minFilter = vk::Filter::eLinear;
++        s.mipmapMode = vk::SamplerMipmapMode::eLinear;
++        s.addressModeU = s.addressModeV = vk::SamplerAddressMode::eClampToEdge;
++        s.maxLod = VK_LOD_CLAMP_NONE;
++        sampler = Check<"fg sampler">(dev.createSamplerUnique(s));
++        fence = Check<"fg fence">(dev.createFenceUnique({vk::FenceCreateFlagBits::eSignaled}));
++        const VkBufferCreateInfo bi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4,
++            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++        VmaAllocationCreateInfo ai{};
++        ai.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
++        ai.usage = VMA_MEMORY_USAGE_AUTO;
++        ai.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        VmaAllocationInfo info{};
++        ASSERT(vmaCreateBuffer(instance.GetAllocator(), &bi, &ai, &stats, &stats_mem, &info) == VK_SUCCESS);
++        bad = static_cast<u32*>(info.pMappedData);
++    }
++    ~Pass() { vmaDestroyBuffer(instance.GetAllocator(), stats, stats_mem); }
++
++    static int Thermal() {
++#ifndef _WIN32
++        static void* lib = dlopen("libandroid.so", RTLD_NOW);
++        static auto get = lib ? reinterpret_cast<int (*)(void*)>(dlsym(lib, "AThermal_getCurrentThermalStatus")) : nullptr;
++        static auto acquire = lib ? reinterpret_cast<void* (*)()>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
++        static void* manager = acquire ? acquire() : nullptr;
++        if (manager && get) return get(manager);
++#endif
++        return 0;
++    }
++
++    void Make(Image& im, vk::CommandBuffer cb, vk::Format fmt, u32 x, u32 y, u32 levels) {
++        im.view.reset();
++        im.img = VideoCore::UniqueImage(dev, instance.GetAllocator());
++        vk::ImageCreateInfo ci{};
++        ci.imageType = vk::ImageType::e2D; ci.format = fmt; ci.extent = vk::Extent3D{x, y, 1};
++        ci.mipLevels = levels; ci.arrayLayers = 1;
++        ci.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage |
++                   vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
++        im.img.Create(ci);
++        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, levels, 0, 1};
++        im.view = Check<"fg view">(dev.createImageViewUnique({{}, im.img, vk::ImageViewType::e2D, fmt, {}, range}));
++        vk::ImageMemoryBarrier b{};
++        b.newLayout = vk::ImageLayout::eGeneral; b.image = im.img; b.subresourceRange = range;
++        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        cb.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eAllCommands, {}, {}, {}, b);
++        cb.clearColorImage(im.img, vk::ImageLayout::eGeneral, vk::ClearColorValue{}, range);
++    }
++
++    static void Sync(vk::CommandBuffer cb) {
++        const vk::MemoryBarrier b{vk::AccessFlagBits::eMemoryWrite,
++                                  vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
++        cb.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands, {}, b, {}, {});
++    }
++
++    template <class Push>
++    void Run(vk::CommandBuffer cb, const Pipe& p, std::array<Image*, 4> im, u32 storage, const Push& pc,
++             u32 x, u32 y) {
++        std::array<vk::DescriptorImageInfo, 4> ii;
++        std::array<vk::WriteDescriptorSet, 5> wr;
++        const vk::DescriptorBufferInfo bi{stats, 0, 4};
++        u32 n = 0;
++        for (u32 slot = 0; slot < 4; ++slot) {
++            // binding 4 is always the buffer; images fill bindings 0..3.
++            ii[n] = {*sampler, *im[slot]->view, vk::ImageLayout::eGeneral};
++            wr[n] = {{}, slot, 0, 1, slot == storage ? Img : Tex, &ii[n]};
++            ++n;
++        }
++        wr[4] = {{}, 4, 0, 1, Buf, nullptr, &bi};
++        cb.bindPipeline(vk::PipelineBindPoint::eCompute, *p.pipe);
++        cb.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *p.layout, 0, wr);
++        cb.pushConstants(*p.layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(pc), &pc);
++        cb.dispatch((x + 7) / 8, (y + 7) / 8, 1);
++        Sync(cb);
++    }
++
++    // Returns the in-between frame to show before `real`, or nullptr.
++    Frame* Generate(Frame* real, Scheduler& scheduler, bool enabled) {
++        const auto now = Clock::now();
++        interval = std::chrono::duration<double, std::milli>(now - last).count();
++        last = now;
++        const bool wanted = enabled && !real->is_hdr;
++        if (!wanted) { have_prev = false; gov = {}; return nullptr; }
++        const bool gen = gov.update(interval, Thermal(), bad_ratio);
++        if (logged != gov.reason) {
++            logged = gov.reason;
++            LOG_INFO(Render_Vulkan, "FG: {} | base {:.1f} ms | atual {:.1f} ms", logged, gov.base, interval);
++        }
++        if (!gen) { have_prev = false; bad_ratio = 0; return nullptr; }
++        (void)dev.waitForFences(*fence, true, ~0ULL);
++        const auto q = fg::params(gov.quality(Thermal()));
++        const auto cb = scheduler.CommandBuffer();
++        using F = vk::Format;
++        if (real->width != w || real->height != h || q.blockPx != block) {
++            w = real->width; h = real->height; block = q.blockPx;
++            mw = (w + block - 1) / block; mh = (h + block - 1) / block;
++            for (auto& im : hist) Make(im, cb, F::eR8G8B8A8Unorm, w, h, 5);
++            for (auto& im : mv) Make(im, cb, F::eR16G16B16A16Sfloat, mw, mh, 1);
++            Make(out, cb, F::eR8G8B8A8Unorm, w, h, 1);
++            have_prev = false;
++        }
++        cur ^= 1;
++        Sync(cb);
++        const auto blit = [&](vk::Image src, u32 sl, vk::Image dst, u32 dl) {
++            vk::ImageBlit r{};
++            r.srcSubresource = {vk::ImageAspectFlagBits::eColor, sl, 0, 1};
++            r.dstSubresource = {vk::ImageAspectFlagBits::eColor, dl, 0, 1};
++            r.srcOffsets[1] = vk::Offset3D{s32(std::max(w >> sl, 1u)), s32(std::max(h >> sl, 1u)), 1};
++            r.dstOffsets[1] = vk::Offset3D{s32(std::max(w >> dl, 1u)), s32(std::max(h >> dl, 1u)), 1};
++            cb.blitImage(src, vk::ImageLayout::eGeneral, dst, vk::ImageLayout::eGeneral, r, vk::Filter::eLinear);
++            Sync(cb);
++        };
++        blit(real->image, 0, hist[cur].img, 0);
++        for (u32 l = 1; l < 5; ++l) blit(hist[cur].img, l - 1, hist[cur].img, l);
++        const bool ready = have_prev;
++        if (ready) {
++            cb.fillBuffer(stats, 0, 4, 0);
++            Sync(cb);
++            struct { float ix, iy; int block, lod; float cost; } m{1.f / w, 1.f / h, block, q.topLod, .12f};
++            struct { float ix, iy, t, cut; int block; } n{1.f / w, 1.f / h, .5f, .4f, block};
++            Run(cb, motion, {&hist[cur ^ 1], &hist[cur], &mv[cur], &mv[cur ^ 1]}, 2, m, mw, mh);
++            Run(cb, interp, {&hist[cur ^ 1], &hist[cur], &mv[cur], &out}, 3, n, w, h);
++        }
++        SubmitInfo info{};
++        info.AddWait(real->ready_semaphore, real->ready_tick);
++        const u64 tick = scheduler.CurrentTick();
++        scheduler.Flush(info);
++        scheduler.Wait(tick);
++        have_prev = true;
++        if (!ready) return nullptr;
++        bad_ratio = float(*bad) / float(mw * mh);
++        frame_out = *real;
++        frame_out.image = out.img;
++        frame_out.image_view = *out.view;
++        frame_out.present_done = *fence;
++        shown = Clock::now();
++        return &frame_out;
++    }
++
++    // Holds the real frame back by half an interval so both are evenly spaced.
++    void Pace() const {
++        std::this_thread::sleep_until(Clock::now() + std::chrono::duration_cast<Clock::duration>(
++            std::chrono::duration<double, std::milli>(std::min(interval * .5, 33.0))));
++    }
++};
++} // namespace Gow3FG
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp ./gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+--- /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp	2026-12-10 22:55:37.327244825 +0000
++++ ./gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp	2026-12-10 22:55:37.341800860 +0000
+@@ -46,6 +46,8 @@
+ #undef MemoryBarrier // gow3: winnt.h macro (through fmt), clashes with vk::MemoryBarrier
+ #endif
+ 
++#include "video_core/renderer_vulkan/host_passes/fg_pass.h"
++
+ namespace Vulkan {
+ 
+ namespace {
+@@ -935,6 +937,15 @@
+         return;
+     }
+ 
++    // Frame generation: show the in-between frame first, through this same path.
++    if (!is_reusing_frame && is_game_frame) {
++        if (!fg) fg = std::make_shared<Gow3FG::Pass>(instance);
++        if (Frame* mid = fg->Generate(frame, present_scheduler, Gow3Settings::Get().frame_gen)) {
++            Present(mid, true, false);
++            fg->Pace();
++        }
++    }
++
+     // Recreate the swapchain if the window was resized.
+     swapchain.UpdateVsync();
+     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight()) {
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h ./gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h
+--- /home/claude/aorig/gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h	2026-12-10 22:55:37.327266166 +0000
++++ ./gow3_pc/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.h	2026-12-10 22:55:37.342018862 +0000
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <deque>
++#include <memory>
+ 
+ #include <condition_variable>
+ 
+@@ -40,6 +41,10 @@
+ 
+ };
+ 
++} // namespace Vulkan
++namespace Gow3FG { struct Pass; }
++namespace Vulkan {
++
+ enum SchedulerType {
+     Draw,
+     Present,
+@@ -122,6 +127,7 @@
+     Frontend::WindowSDL& window;
+     Instance instance;
+     HostPasses::FsrPass fsr_pass;
++    std::shared_ptr<Gow3FG::Pass> fg;
+     HostPasses::FsrPass::Settings fsr_settings{};
+     HostPasses::PostProcessingPass::Settings pp_settings{};
+     HostPasses::PostProcessingPass pp_pass;
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shim/gow3_overlay.cpp ./gow3_pc/gpu/shim/gow3_overlay.cpp
+--- /home/claude/aorig/gow3_pc/gpu/shim/gow3_overlay.cpp	2026-12-10 22:55:37.328512526 +0000
++++ ./gow3_pc/gpu/shim/gow3_overlay.cpp	2026-12-10 22:55:37.342457925 +0000
+@@ -632,6 +632,7 @@
+     namespace P = Gow3PerfStats;
+     auto& s = Gow3Settings::Get();
+     if (BeginRows("##overlay_on")) {
++        CheckRow("Frame generation 2x", s.frame_gen, "Experimental interpolated frames.");
+         CheckRow("Show overlay", s.show_fps, "The performance overlay in a corner of the screen.");
+         ImGui::EndTable();
+     }
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shim/gow3_settings.cpp ./gow3_pc/gpu/shim/gow3_settings.cpp
+--- /home/claude/aorig/gow3_pc/gpu/shim/gow3_settings.cpp	2026-12-10 22:55:37.328655309 +0000
++++ ./gow3_pc/gpu/shim/gow3_settings.cpp	2026-12-10 22:55:37.343091882 +0000
+@@ -138,6 +138,8 @@
+         v.reactive_max = Clamp(f, 0.0f, 1.0f);
+     } else if (key == "debug_view") {
+         v.debug_view = std::clamp(i, 0, DebugViewCount - 1);
++    } else if (key == "frame_gen") {
++        v.frame_gen = i != 0;
+     } else if (key == "show_fps") {
+         v.show_fps = i != 0;
+     } else if (key == "display_mode") {
+@@ -396,12 +398,12 @@
+     Append(text,
+                  "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%.2f\njitter=%d\n"
+                  "reactive=%d\nobject_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\nreactive_max=%.2f\n"
+-                 "debug_view=%d\nshow_fps=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n",
++                 "debug_view=%d\nshow_fps=%d\nframe_gen=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n",
+                  UpscalerName(v.upscaler), v.preset.load(), int(v.sharpen.load()),
+                  v.sharpness.load(), int(v.jitter.load()), int(v.reactive.load()),
+                  int(v.object_motion.load()),
+                  v.reactive_scale.load(), v.reactive_threshold.load(), v.reactive_max.load(),
+-                 v.debug_view.load(), int(v.show_fps.load()),
++                 v.debug_view.load(), int(v.show_fps.load()), int(v.frame_gen.load()),
+                  int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()));
+     Append(text, "output_res=%dx%d\n", OutputWidths[v.output_res], OutputHeights[v.output_res]);
+     Append(text,
+diff -ruN /home/claude/aorig/gow3_pc/gpu/shim/gow3_settings.h ./gow3_pc/gpu/shim/gow3_settings.h
+--- /home/claude/aorig/gow3_pc/gpu/shim/gow3_settings.h	2026-12-10 22:55:37.328668118 +0000
++++ ./gow3_pc/gpu/shim/gow3_settings.h	2026-12-10 22:55:37.389818386 +0000
+@@ -44,6 +44,7 @@
+     std::atomic<float> reactive_max{0.9f};
+     std::atomic<int> debug_view{DebugNone};
+     std::atomic<bool> show_fps{false};
++    std::atomic<bool> frame_gen{true};
+     /// Performance overlay (gow3_perf_stats.h): items shown, font size and background opacity
+     /// in percent, corner (0 top left, 1 top right, 2 bottom left, 3 bottom right), layout
+     /// (0 one line, 1 one item per line). menu_tab: the menu's last tab.

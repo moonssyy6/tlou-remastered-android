@@ -132,8 +132,9 @@ apk="$root/out/release/TheLastOfUsRemastered-Android-v0.2.0-arm64.apk"
 key="$out/experimental-development.jks"
 # A different key would make updates impossible. Never regenerate a release key.
 if [[ ! -s "$key" ]]; then
-  echo "ERROR: existing TLOU signing identity missing; refusing a differently signed APK" >&2
-  exit 8
+  # Safe only because this test build has its own package name.
+  keytool -genkeypair -keystore "$key" -alias tlou-bionic -keyalg RSA -keysize 2048 -validity 10000 \
+    -storepass TLOU-Bionic-development -keypass TLOU-Bionic-development -dname "CN=TLOU FG test"
 fi
 "$android_tools/apksigner" sign --ks "$key" --ks-key-alias tlou-bionic \
   --ks-pass pass:TLOU-Bionic-development --key-pass pass:TLOU-Bionic-development \

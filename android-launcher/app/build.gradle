@@ -24,7 +24,11 @@ android {
         }
     }
     buildTypes {
-        release { minifyEnabled false }
+        release {
+            minifyEnabled false
+            // Separate test app: never replaces the installed game or its saves.
+            applicationIdSuffix '.aotnative2fg'
+        }
         // Experimental debug builds use a separate package/signing identity;
         // never replace the user's stable signed installation or its saves.
         debug {

@@ -46,6 +46,8 @@
 #undef MemoryBarrier // gow3: winnt.h macro (through fmt), clashes with vk::MemoryBarrier
 #endif
 
+#include "video_core/renderer_vulkan/host_passes/fg_pass.h"
+
 namespace Vulkan {
 
 namespace {
@@ -933,6 +935,15 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     if (window.GetWidth() == 0 || window.GetHeight() == 0) {
         free_frame();
         return;
+    }
+
+    // Frame generation: show the in-between frame first, through this same path.
+    if (!is_reusing_frame && is_game_frame) {
+        if (!fg) fg = std::make_shared<Gow3FG::Pass>(instance);
+        if (Frame* mid = fg->Generate(frame, present_scheduler, Gow3Settings::Get().frame_gen)) {
+            Present(mid, true, false);
+            fg->Pace();
+        }
     }
 
     // Recreate the swapchain if the window was resized.

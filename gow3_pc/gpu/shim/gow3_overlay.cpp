@@ -632,6 +632,7 @@ void OverlayTab() {
     namespace P = Gow3PerfStats;
     auto& s = Gow3Settings::Get();
     if (BeginRows("##overlay_on")) {
+        CheckRow("Frame generation 2x", s.frame_gen, "Experimental interpolated frames.");
         CheckRow("Show overlay", s.show_fps, "The performance overlay in a corner of the screen.");
         ImGui::EndTable();
     }

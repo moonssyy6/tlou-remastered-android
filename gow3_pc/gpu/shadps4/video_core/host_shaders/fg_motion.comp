@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Um invocation por bloco. Saída: v (pixels), com curr(p) ~= prev(p+v).
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D prevTex;   // com mips
+layout(set=0,binding=1) uniform sampler2D currTex;   // com mips
+layout(set=0,binding=2,rgba16f) uniform writeonly image2D mvOut;
+layout(set=0,binding=3) uniform sampler2D mvPrev;    // vetores do quadro anterior
+layout(set=0,binding=4,std430) buffer Stats { uint bad; }; // zerar com vkCmdFillBuffer
+layout(push_constant) uniform PC { vec2 invSize; int blockPx; int topLod; float badCost; } pc;
+
+float luma(sampler2D t, vec2 px, float lod) {
+    return dot(textureLod(t, px*pc.invSize, lod).rgb, vec3(.299,.587,.114));
+}
+float cost(vec2 c, vec2 v, float lod) {
+    float gap = max(float(pc.blockPx)*.25, exp2(lod)), s = 0.0;
+    for (int y=0; y<4; y++) for (int x=0; x<4; x++) {
+        vec2 p = c + (vec2(x,y)-1.5)*gap;
+        s += abs(luma(currTex,p,lod) - luma(prevTex,p+v,lod));
+    }
+    return s/16.0;
+}
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, imageSize(mvOut)))) return;
+    vec2 c = (vec2(id)+.5)*float(pc.blockPx);
+    float top = float(pc.topLod);
+    vec2 best = texelFetch(mvPrev, id, 0).xy;
+    if (cost(c,vec2(0),top) <= cost(c,best,top)) best = vec2(0);
+    for (float st=exp2(top); st>=.5; st*=.5) {       // grosso -> fino
+        float lod = log2(max(st,1.0));
+        vec2 base = best; float bc = cost(c,base,lod);
+        for (int y=-1; y<=1; y++) for (int x=-1; x<=1; x++) {
+            if (x==0 && y==0) continue;
+            vec2 v = base + vec2(x,y)*st;
+            float k = cost(c,v,lod) + length(v-base)*.0002;
+            if (k < bc) { bc = k; best = v; }
+        }
+    }
+    float e = cost(c,best,0.0);
+    if (e > pc.badCost) atomicAdd(bad, 1u);
+    imageStore(mvOut, id, vec4(best, e, 0));
+}

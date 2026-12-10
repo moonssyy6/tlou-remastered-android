@@ -4,6 +4,7 @@
 #pragma once
 
 #include <deque>
+#include <memory>
 
 #include <condition_variable>
 
@@ -39,6 +40,10 @@ struct Frame {
     u8 id{};
 
 };
+
+} // namespace Vulkan
+namespace Gow3FG { struct Pass; }
+namespace Vulkan {
 
 enum SchedulerType {
     Draw,
@@ -122,6 +127,7 @@ private:
     Frontend::WindowSDL& window;
     Instance instance;
     HostPasses::FsrPass fsr_pass;
+    std::shared_ptr<Gow3FG::Pass> fg;
     HostPasses::FsrPass::Settings fsr_settings{};
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;

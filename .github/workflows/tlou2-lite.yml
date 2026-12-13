@@ -1,0 +1,26 @@
+name: TLOU II Lite - inventory validation
+on:
+  push:
+    branches: [tlou2-a56-lite]
+    paths: ['tlou2-lite/**', '.github/workflows/tlou2-lite.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate inventory tool
+        run: |
+          python3 -m py_compile tlou2-lite/inspect_dump.py
+          python3 -m unittest discover -s tlou2-lite -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TLOU2-Lite-inventory-not-a-game
+          path: |
+            tlou2-lite/inspect_dump.py
+            tlou2-lite/README.md
+          if-no-files-found: error
